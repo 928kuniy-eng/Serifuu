@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Serifu Beat Prototype</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#111;color:#eee}
+header{padding:14px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #333;position:sticky;top:0;background:#111;z-index:5}
+button,input{font:inherit}
+button{background:#252525;color:#eee;border:1px solid #555;border-radius:8px;padding:9px 13px}
+button:active{transform:scale(.98)}
+input[type=number]{width:80px;background:#222;color:#eee;border:1px solid #555;border-radius:7px;padding:8px}
+main{padding:16px;max-width:1200px;margin:auto}
+.panel{background:#181818;border:1px solid #333;border-radius:12px;padding:14px;margin-bottom:14px}
+h2{font-size:15px;margin:0 0 12px}
+#file{max-width:100%}
+.waveWrap{overflow-x:auto;border:1px solid #444;border-radius:8px;background:#090909;touch-action:none}
+#wave{display:block;width:1800px;height:280px}
+.help{color:#aaa;font-size:13px;line-height:1.5;margin-top:10px}
+.status{font-size:13px;color:#bbb}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.markerList{display:flex;gap:6px;flex-wrap:wrap}
+.tag{padding:5px 8px;border:1px solid #555;border-radius:6px;font-size:12px;color:#ccc}
+#time{font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<header>
+  <strong>Serifu Beat</strong>
+  <label>音声 <input id="file" type="file" accept="audio/*"></label>
+  <button id="play" disabled>▶ 再生</button>
+  <button id="stop" disabled>■ 停止</button>
+  <label>BPM <input id="bpm" type="number" min="30" max="300" value="120"></label>
+  <span id="time">0.000 s</span>
+</header>
+
+<main>
+<section class="panel">
+<h2>ソース波形</h2>
+<div class="waveWrap" id="wrap">
+  <canvas id="wave" width="1800" height="280"></canvas>
+</div>
+<div class="help">
+開始マーカーは緑。波形をタップすると通常マーカーを追加できます。<br>
+マーカーはドラッグしてソース内の位置を細かく調整できます。右クリック/長押し相当の操作は、通常マーカーを選択して「削除」ボタンを使ってください。
+</div>
+</section>
+
+<section class="panel">
+<div class="row">
+  <button id="setStart" disabled>選択マーカーを開始位置にする</button>
+  <button id="delete" disabled>選択マーカーを削除</button>
+  <button id="clear" disabled>通常マーカー全削除</button>
+</div>
+<div class="status" id="status">音声を読み込んでください。</div>
+</section>
+
+<section class="panel">
+<h2>マーカー</h2>
+<div class="markerList" id="markers"></div>
+<div class="help">番号は保存されません。再生時にソース上の位置が早い順で一時的に並べます。</div>
+</section>
+
+<section class="panel">
+<h2>8分音符</h2>
+<div class="status" id="gridInfo">BPM 120 → 8分音符 0.250 秒</div>
+<div class="help">この試作ではグリッド表示と計算確認だけです。次の段階でマーカー間の音声を8分音符へ割り当てます。</div>
+</section>
+</main>
+
+<script>
+const canvas=document.getElementById('wave');
+const ctx=canvas.getContext('2d');
+const wrap=document.getElementById('wrap');
+const fileInput=document.getElementById('file');
+const playBtn=document.getElementById('play');
+const stopBtn=document.getElementById('stop');
+const bpmInput=document.getElementById('bpm');
+const timeEl=document.getElementById('time');
+const statusEl=document.getElementById('status');
+const markersEl=document.getElementById('markers');
+const setStartBtn=document.getElementById('setStart');
+const deleteBtn=document.getElementById('delete');
+const clearBtn=document.getElementById('clear');
+const gridInfo=document.getElementById('gridInfo');
+
+let audioCtx=null, buffer=null, source=null, startedAt=0, startOffset=0;
+let raf=null;
+let markers=[]; // {id, pos}
+let startPos=0;
+let selectedId=null;
+let drag=null;
+
+function resizeCanvas(){
+  const w=1800;
+  canvas.width=w; canvas.height=280;
+  draw();
+}
+function xFromPos(p){return buffer ? p/buffer.duration*canvas.width : 0}
+function posFromX(x){return Math.max(0,Math.min(buffer.duration,x/canvas.width*buffer.duration))}
+function draw(){
+  const w=canvas.width,h=canvas.height;
+  ctx.clearRect(0,0,w,h);
+  ctx.fillStyle="#090909";ctx.fillRect(0,0,w,h);
+  if(!buffer){
+    ctx.fillStyle="#666";ctx.font="16px sans-serif";ctx.fillText("音声を読み込むと波形が表示されます",30,140);
+    return;
+  }
+  const data=buffer.getChannelData(0), step=Math.max(1,Math.floor(data.length/w));
+  ctx.beginPath();ctx.strokeStyle="#aaa";ctx.lineWidth=1;
+  for(let x=0;x<w;x++){
+    let s=Math.floor(x*data.length/w), e=Math.min(data.length,s+step);
+    let min=1,max=-1;
+    for(let i=s;i<e;i++){const v=data[i];if(v<min)min=v;if(v>max)max=v}
+    ctx.moveTo(x,h/2+min*h*.42);ctx.lineTo(x,h/2+max*h*.42);
+  }
+  ctx.stroke();
+  // grid
+  const eighth=60/Number(bpmInput.value)/2;
+  ctx.strokeStyle="#252525";
+  for(let t=0;t<buffer.duration;t+=eighth){
+    const x=xFromPos(t);
+    ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,h);ctx.stroke();
+  }
+  // start marker
+  drawMarker(startPos,"#66dd88",selectedId==="start");
+  markers.forEach(m=>drawMarker(m.pos,"#ddd",selectedId===m.id));
+}
+function drawMarker(pos,color,sel){
+  const x=xFromPos(pos);
+  ctx.strokeStyle=color;ctx.lineWidth=sel?3:2;
+  ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,canvas.height);ctx.stroke();
+  ctx.fillStyle=color;
+  ctx.beginPath();ctx.arc(x,24,7,0,Math.PI*2);ctx.fill();
+}
+function nearestMarker(x){
+  let best=null,bd=18;
+  const all=[{id:"start",pos:startPos},...markers];
+  for(const m of all){const d=Math.abs(x-xFromPos(m.pos));if(d<bd){bd=d;best=m}}
+  return best;
+}
+function markerAtEvent(e){
+  const r=canvas.getBoundingClientRect();
+  const scale=canvas.width/r.width;
+  return (e.clientX-r.left)*scale;
+}
+canvas.addEventListener("pointerdown",e=>{
+  if(!buffer)return;
+  const x=markerAtEvent(e), near=nearestMarker(x);
+  if(near){
+    selectedId=near.id;
+    drag={id:near.id};
+    canvas.setPointerCapture(e.pointerId);
+  }else{
+    const m={id:crypto.randomUUID(),pos:posFromX(x)};
+    markers.push(m); selectedId=m.id; render();
+  }
+  render();
+});
+canvas.addEventListener("pointermove",e=>{
+  if(!drag||!buffer)return;
+  const x=markerAtEvent(e),p=posFromX(x);
+  if(drag.id==="start")startPos=p;
+  else {const m=markers.find(v=>v.id===drag.id);if(m)m.pos=p}
+  render();
+});
+canvas.addEventListener("pointerup",()=>{drag=null});
+canvas.addEventListener("pointercancel",()=>{drag=null});
+
+function render(){
+  draw();renderList();
+  const selected=selectedId==="start" ? {pos:startPos} : markers.find(m=>m.id===selectedId);
+  setStartBtn.disabled=!selected || selectedId==="start";
+  deleteBtn.disabled=!selected || selectedId==="start";
+  clearBtn.disabled=markers.length===0;
+  if(selected)statusEl.textContent=`選択中: ${selectedId==="start"?"開始マーカー":"通常マーカー"} / ${selected.pos.toFixed(3)} 秒`;
+  else statusEl.textContent="マーカーをタップまたはドラッグして選択できます。";
+}
+function renderList(){
+  markersEl.innerHTML="";
+  const s=document.createElement("span");s.className="tag";s.textContent=`開始 ${startPos.toFixed(3)}s`;markersEl.appendChild(s);
+  [...markers].sort((a,b)=>a.pos-b.pos).forEach((m,i)=>{
+    const t=document.createElement("button");t.className="tag";t.textContent=`${i+1}: ${m.pos.toFixed(3)}s`;
+    t.onclick=()=>{selectedId=m.id;render();canvas.scrollLeft=Math.max(0,xFromPos(m.pos)-wrap.clientWidth/2)};
+    markersEl.appendChild(t);
+  });
+}
+setStartBtn.onclick=()=>{
+  const m=markers.find(v=>v.id===selectedId);if(!m)return;
+  startPos=m.pos;markers=markers.filter(v=>v.id!==selectedId);selectedId="start";render();
+};
+deleteBtn.onclick=()=>{
+  markers=markers.filter(v=>v.id!==selectedId);selectedId=null;render();
+};
+clearBtn.onclick=()=>{markers=[];selectedId=null;render()};
+
+fileInput.onchange=async()=>{
+  const f=fileInput.files[0];if(!f)return;
+  stop();
+  try{
+    audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+    buffer=await audioCtx.decodeAudioData(await f.arrayBuffer());
+    startPos=0;markers=[];selectedId=null;
+    playBtn.disabled=false;stopBtn.disabled=false;
+    statusEl.textContent=`${f.name} / ${buffer.duration.toFixed(3)} 秒`;
+    render();
+  }catch(err){statusEl.textContent="音声を読み込めませんでした: "+err.message}
+};
+function stop(){
+  if(source){try{source.stop()}catch{} source=null}
+  if(raf)cancelAnimationFrame(raf);raf=null;
+  timeEl.textContent="0.000 s";
+}
+playBtn.onclick=async()=>{
+  if(!buffer)return;
+  stop(); await audioCtx.resume();
+  source=audioCtx.createBufferSource();source.buffer=buffer;source.connect(audioCtx.destination);
+  startOffset=0;startedAt=audioCtx.currentTime;
+  source.start(0,startOffset);source.onended=()=>{source=null;if(raf)cancelAnimationFrame(raf);raf=null};
+  tick();
+};
+function tick(){
+  if(!audioCtx||!buffer)return;
+  const t=Math.min(buffer.duration-startOffset,audioCtx.currentTime-startedAt+startOffset);
+  timeEl.textContent=t.toFixed(3)+" s";
+  if(source)raf=requestAnimationFrame(tick);
+}
+stopBtn.onclick=stop;
+bpmInput.oninput=()=>{
+  const bpm=Math.max(30,Math.min(300,Number(bpmInput.value)||120));
+  gridInfo.textContent=`BPM ${bpm} → 8分音符 ${(60/bpm/2).toFixed(3)} 秒`;
+  draw();
+};
+resizeCanvas();render();
+</script>
+</body>
+</html>
